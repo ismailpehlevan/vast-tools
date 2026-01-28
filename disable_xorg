@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+### ===================== AYARLAR =====================
+LOG_FILE="/var/log/headless-xorg-disable.log"
+GRUB_FILE="/etc/default/grub"
+
+### ===================== RENKLER =====================
+RED="\e[31m"
+GREEN="\e[32m"
+YELLOW="\e[33m"
+BLUE="\e[34m"
+RESET="\e[0m"
+
+### ===================== LOG =====================
+log() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') | $1" >> "$LOG_FILE"
+}
+
+### ===================== UI =====================
+info()    { echo -e "${BLUE}[INFO]${RESET} $1"; log "[INFO] $1"; }
+success() { echo -e "${GREEN}[OK]${RESET}   $1"; log "[OK]   $1"; }
+warn()    { echo -e "${YELLOW}[WARN]${RESET} $1"; log "[WARN] $1"; }
+error()   { echo -e "${RED}[ERR]${RESET}  $1"; log "[ERR]  $1"; }
+
+die() {
+  error "$1"
+  exit 1
+}
+
+confirm() {
+  read -rp "$(echo -e "${YELLOW}$1 [y/N]: ${RESET}")" ans
+  [[ "${ans,,}" == "y" ]]
+}
+
+### ===================== ROOT =====================
+if [[ $EUID -ne 0 ]]; then
+  echo "Bu script root olarak çalıştırılmalı (sudo)." >&2
+  exit 1
+fi
+
+touch "$LOG_FILE" || die "Log dosyası oluşturulamadı: $LOG_FILE"
+
+clear
+info "Ubuntu Desktop → Kalıcı Headless dönüşüm başlatıldı"
+info "Log dosyası: $LOG_FILE"
+
+confirm "Devam edilsin mi?" || die "Kullanıcı iptal etti."
+
+### ===================== 1. SYSTEMD TARGET =====================
+info "Varsayılan target 'multi-user.target' yapılıyor (GUI devre dışı)..."
+systemctl set-default multi-user.target \
+  && success "Default target ayarlandı." \
+  || die "systemctl set-default başarısız."
+
+### ===================== 2. DISPLAY MANAGER =====================
+info "Display manager'lar kontrol ediliyor..."
+
+DM_FOUND=false
+for dm in gdm3 lightdm sddm; do
+  if systemctl list-unit-files | grep -q "^$dm.service"; then
+    DM_FOUND=true
+    warn "$dm bulundu, devre dışı bırakılıyor..."
+    systemctl disable "$dm" || warn "$dm disable edilemedi."
+    systemctl stop "$dm" || warn "$dm zaten çalışmıyor."
+    success "$dm kapatıldı."
+  fi
+done
+
+$DM_FOUND || warn "Display manager bulunamadı."
+
+### ===================== 3. XORG KİLİT =====================
+info "Xorg binary'leri kilitleniyor (çalıştırılamaz hale getiriliyor)..."
+
+for path in /usr/bin/Xorg /usr/lib/xorg/Xorg; do
+  if [[ -f "$path" ]]; then
+    chmod -x "$path" \
+      && success "$path kilitlendi." \
+      || warn "$path chmod başarısız."
+  else
+    warn "$path bulunamadı."
+  fi
+done
+
+### ===================== 4. GRUB (GÜVENLİ EKLEME) =====================
+info "GRUB kernel parametreleri korunarak güncelleniyor..."
+
+[[ -f "$GRUB_FILE" ]] || die "$GRUB_FILE bulunamadı."
+
+BACKUP="$GRUB_FILE.backup.$(date +%Y%m%d_%H%M%S)"
+cp "$GRUB_FILE" "$BACKUP" \
+  && success "GRUB yedeği alındı: $BACKUP" \
+  || die "GRUB yedeği alınamadı."
+
+if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB_FILE"; then
+
+  CURRENT=$(grep '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB_FILE" | cut -d'"' -f2)
+  NEW="$CURRENT"
+
+  if ! grep -qw "text" <<< "$CURRENT"; then
+    NEW="$NEW text"
+    info "'text' parametresi eklenecek."
+  fi
+
+  if ! grep -qw "nomodeset" <<< "$CURRENT"; then
+    NEW="$NEW nomodeset"
+    info "'nomodeset' parametresi eklenecek."
+  fi
+
+  if [[ "$NEW" != "$CURRENT" ]]; then
+    sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"${NEW}\"|" "$GRUB_FILE"
+    success "GRUB_CMDLINE_LINUX_DEFAULT güncellendi."
+    log "ÖNCE: $CURRENT"
+    log "SONRA: $NEW"
+  else
+    success "GRUB_CMDLINE_LINUX_DEFAULT zaten uygun, değişiklik yapılmadı."
+  fi
+
+else
+  die "GRUB_CMDLINE_LINUX_DEFAULT satırı bulunamadı."
+fi
+
+update-grub \
+  && success "update-grub tamamlandı." \
+  || die "update-grub başarısız."
+
+### ===================== 5. NVIDIA (OPSİYONEL) =====================
+if command -v nvidia-smi >/dev/null 2>&1; then
+  info "NVIDIA GPU tespit edildi."
+
+  if command -v nvidia-xconfig >/dev/null 2>&1; then
+    info "NVIDIA X bağımlılığı kaldırılıyor..."
+    nvidia-xconfig --no-x-check --allow-empty-initial-configuration \
+      && success "nvidia-xconfig uygulandı." \
+      || warn "nvidia-xconfig başarısız (kritik değil)."
+  fi
+
+  for svc in nvidia-powerd nvidia-fabricmanager; do
+    if systemctl list-unit-files | grep -q "^$svc"; then
+      systemctl disable "$svc" && success "$svc disable edildi." || warn "$svc disable edilemedi."
+    fi
+  done
+else
+  info "NVIDIA GPU bulunamadı, bu adım atlandı."
+fi
+
+### ===================== SON =====================
+echo
+success "HEADLESS dönüşüm tamamlandı."
+info "Sistem reboot sonrası GUI açmayacak."
+info "Log dosyası: $LOG_FILE"
+echo
+
+confirm "Şimdi reboot edilsin mi?" && reboot || success "Reboot iptal edildi."
